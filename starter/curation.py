@@ -1,6 +1,7 @@
 """CP3 · Khử mẫu gần trùng, chống rò rỉ tập kiểm định và tính cỡ mẫu hiệu dụng (ESS)."""
 from __future__ import annotations
 
+import math
 import numpy as np
 
 
@@ -10,7 +11,13 @@ def cosine_sim_matrix(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     An toàn với vector không (chia cho max(||v||_2, 1e-12)).
     Ví dụ: A = [[1, 0]], B = [[1, 1], [0, 2]] -> [[0.707107, 0.0]].
     """
-    raise NotImplementedError("TODO CP3: cosine_sim_matrix")
+    a = np.asarray(A, dtype=float)
+    b = np.asarray(B, dtype=float)
+    if a.shape[0] == 0 or b.shape[0] == 0:
+        return np.zeros((a.shape[0], b.shape[0]), dtype=float)
+    a_norm = a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-12)
+    b_norm = b / np.maximum(np.linalg.norm(b, axis=1, keepdims=True), 1e-12)
+    return a_norm @ b_norm.T
 
 
 def dedup_and_decontaminate(
@@ -32,7 +39,61 @@ def dedup_and_decontaminate(
     Trả về `(final_keep_mask, stats)` với `stats` gồm:
         `candidates_in`, `dropped_val_leak`, `dropped_duplicate`, `kept_final`.
     """
-    raise NotImplementedError("TODO CP3: dedup_and_decontaminate")
+    embs_arr = np.asarray(embs, dtype=float)
+    cand_mask = np.asarray(candidate_mask, dtype=bool)
+    val_arr = np.asarray(val_embs, dtype=float)
+
+    final_keep_mask = np.zeros(len(embs_arr), dtype=bool)
+    cand_indices = np.flatnonzero(cand_mask)
+    candidates_in = int(len(cand_indices))
+
+    if candidates_in == 0:
+        return final_keep_mask, {
+            "candidates_in": 0,
+            "dropped_val_leak": 0,
+            "dropped_duplicate": 0,
+            "kept_final": 0,
+        }
+
+    # 1. Decontamination against val_embs
+    dropped_val_leak = 0
+    surviving_indices: list[int] = []
+    if len(val_arr) > 0:
+        sim_to_val = cosine_sim_matrix(embs_arr[cand_indices], val_arr)
+        max_val_sim = np.max(sim_to_val, axis=1)
+        for idx, msim in zip(cand_indices, max_val_sim):
+            if msim >= leak_thresh:
+                dropped_val_leak += 1
+            else:
+                surviving_indices.append(int(idx))
+    else:
+        surviving_indices = [int(i) for i in cand_indices]
+
+    # 2. Greedy near-deduplication against previously kept samples
+    dropped_duplicate = 0
+    kept_indices: list[int] = []
+    if surviving_indices:
+        surv_embs = embs_arr[surviving_indices]
+        surv_norms = surv_embs / np.maximum(np.linalg.norm(surv_embs, axis=1, keepdims=True), 1e-12)
+        kept_norms: list[np.ndarray] = []
+        for pos, idx in enumerate(surviving_indices):
+            vec = surv_norms[pos]
+            if kept_norms:
+                sims = np.dot(np.asarray(kept_norms), vec)
+                if float(np.max(sims)) >= dup_thresh:
+                    dropped_duplicate += 1
+                    continue
+            kept_indices.append(idx)
+            kept_norms.append(vec)
+            final_keep_mask[idx] = True
+
+    stats = {
+        "candidates_in": candidates_in,
+        "dropped_val_leak": int(dropped_val_leak),
+        "dropped_duplicate": int(dropped_duplicate),
+        "kept_final": int(len(kept_indices)),
+    }
+    return final_keep_mask, stats
 
 
 def effective_sample_size(weights: np.ndarray) -> float:
@@ -42,7 +103,16 @@ def effective_sample_size(weights: np.ndarray) -> float:
     tổng số lượt mẫu = 1180, nhưng sum(w^2) = 980 + 2000 = 2980 -> ESS = 1180^2 / 2980 ≈ 467.25.
     Trả về 0.0 nếu mảng rỗng hoặc tổng trọng số <= 0.
     """
-    raise NotImplementedError("TODO CP3: effective_sample_size")
+    w = np.asarray(weights, dtype=float)
+    if w.size == 0:
+        return 0.0
+    total_w = float(np.sum(w))
+    if total_w <= 0.0:
+        return 0.0
+    sum_sq = float(np.sum(w ** 2))
+    if sum_sq <= 0.0:
+        return 0.0
+    return float((total_w ** 2) / sum_sq)
 
 
 def select_informative_budget(
@@ -66,4 +136,34 @@ def select_informative_budget(
            theo `u_i` GIẢM DẦN (hoà thì chỉ số `i` nhỏ hơn đứng trước).
         5. Trả về mảng bool `selected_mask` dài bằng `len(labels)`.
     """
-    raise NotImplementedError("TODO CP3: select_informative_budget")
+    labels_arr = np.asarray(labels, dtype=int)
+    probs_arr = np.asarray(v1_probs, dtype=float)
+    keep_arr = np.asarray(keep_mask, dtype=bool)
+
+    selected_mask = np.zeros(len(labels_arr), dtype=bool)
+    cand_indices = np.flatnonzero(keep_arr)
+    if len(cand_indices) <= budget_k:
+        selected_mask[cand_indices] = True
+        return selected_mask
+
+    uncertainty = 1.0 - np.abs(2.0 * probs_arr - 1.0)
+    pos_indices = [int(i) for i in cand_indices if labels_arr[i] == 1]
+    neg_indices = [int(i) for i in cand_indices if labels_arr[i] == 0]
+
+    pos_indices.sort(key=lambda i: (-float(uncertainty[i]), i))
+    neg_indices.sort(key=lambda i: (-float(uncertainty[i]), i))
+
+    q = int(math.floor(budget_k * min_class_ratio))
+    chosen: list[int] = []
+    chosen.extend(pos_indices[:q])
+    chosen.extend(neg_indices[:q])
+    chosen_set = set(chosen)
+
+    remaining_budget = budget_k - len(chosen)
+    if remaining_budget > 0:
+        rest = [int(i) for i in cand_indices if int(i) not in chosen_set]
+        rest.sort(key=lambda i: (-float(uncertainty[i]), i))
+        chosen.extend(rest[:remaining_budget])
+
+    selected_mask[chosen] = True
+    return selected_mask
